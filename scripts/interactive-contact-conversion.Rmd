@@ -18,7 +18,7 @@ Export contacts as **CSV** (Google Contacts or compatible; column names must mat
 This script reads a CSV from `../data/g-contacts_exports/`. Update the path below when you use a new export.
 
 ```{r read-google-contacts, message=FALSE}
-contacts_path <- "../data/g-contacts_exports/2025-11-11_contacts.csv"
+contacts_path <- "../data/g-contacts_exports/2026-12-14_contacts.csv"
 
 contacts_raw <- read_csv(contacts_path)
 
@@ -27,16 +27,29 @@ head(contacts_raw)
 
 ## Select and clean columns
 
+Rows without a home city are dropped. When the home street is blank and a home PO Box is present, the PO Box is used as the street.
+
 ```{r select-columns}
 contacts <- contacts_raw %>%
   select(
     `First Name`,
     `Last Name`,
     `Home Street`,
+    `Home Address PO Box`,
     `Home City`,
     `Home State`,
     `Home Postal Code`
   ) %>%
+  mutate(
+    `Home Street` = {
+      street <- str_trim(as.character(`Home Street`))
+      po_box <- str_trim(as.character(`Home Address PO Box`))
+      street[is.na(street) | !nzchar(street)] <- NA_character_
+      po_box[is.na(po_box) | !nzchar(po_box)] <- NA_character_
+      coalesce(street, po_box)
+    }
+  ) %>%
+  select(-`Home Address PO Box`) %>%
   drop_na(`Home City`)
 
 head(contacts)
@@ -44,30 +57,72 @@ head(contacts)
 
 ## Merge duplicate addresses
 
-Contacts at the same address are merged into one row. Matching uses the first two words of `Home Street` (e.g. house number + street name) so small wording differences (Rd vs Road) still group together.
+Contacts at the same address are merged into one row. Matching uses the first two words of `Home Street` (e.g. house number + street name) so small wording differences (Rd vs Road) still group together. A PO Box is matched on its box number and city, so different boxes stay separate.
+
+Names stay in the two name columns so every export still prints `First Name` + `Last Name`. A shared last name becomes `Jane & John Doe`. Different last names keep each person intact, so Jane Buck and John Doe become `Jane Buck & John Doe`. A blank last name is omitted: Jane Doe and John with no last name become `Jane & John Doe`, and Amy with no last name stays `Amy`.
 
 ```{r merge-duplicates}
+# Return c(first_name_column, last_name_column) for one household.
+# Different last names are stored as "Jane Buck" and "& John Doe" so that
+# paste(first, last) prints "Jane Buck & John Doe".
+# Blank last names are treated as missing so they are not printed as "NA".
+blank_to_na <- function(x) {
+  x <- str_trim(as.character(x))
+  x[is.na(x) | !nzchar(x)] <- NA_character_
+  x
+}
+
+household_names <- function(first_names, last_names) {
+  last_names <- blank_to_na(last_names)
+  surnames <- unique(last_names[!is.na(last_names)])
+
+  if (length(surnames) > 1) {
+    people <- if_else(is.na(last_names), first_names, paste(first_names, last_names))
+    c(
+      paste(people[-length(people)], collapse = " & "),
+      paste0("& ", people[length(people)])
+    )
+  } else if (length(first_names) > 1) {
+    c(
+      paste(first_names, collapse = " & "),
+      if (length(surnames) == 1) surnames else NA_character_
+    )
+  } else {
+    c(first_names[[1]], if (length(surnames) == 1) surnames else NA_character_)
+  }
+}
+
+# "10 Main Street" and "10 Main Rd" share a key. "PO Box 2350" must not
+# share a key with "PO Box 6149", so PO Boxes use the box number and city.
+make_street_key <- function(street, city, state) {
+  street <- str_trim(as.character(street))
+  po_number <- str_match(
+    str_to_lower(street),
+    "^(?:p\\.?\\s*o\\.?|post office)\\s+box\\s*#?\\s*(\\d+)"
+  )[, 2]
+  po_key <- paste(
+    "po box",
+    po_number,
+    str_to_lower(str_trim(as.character(city))),
+    str_to_lower(str_trim(as.character(state)))
+  )
+  if_else(!is.na(po_number), po_key, word(street, 1, 2))
+}
+
 contacts <- contacts %>%
-  mutate(street_key = word(`Home Street`, 1, 2)) %>%
+  mutate(street_key = make_street_key(`Home Street`, `Home City`, `Home State`)) %>%
   group_by(street_key) %>%
   summarise(
-    `First Name` = if_else(
-      n() > 1,
-      paste(`First Name`, collapse = " & "),
-      first(`First Name`)
-    ),
-    `Last Name` = if_else(
-      n_distinct(`Last Name`) > 1,
-      paste(unique(`Last Name`), collapse = " & "),
-      first(`Last Name`)
-    ),
+    name_parts = list(household_names(`First Name`, `Last Name`)),
+    `First Name` = name_parts[[1]][1],
+    `Last Name` = name_parts[[1]][2],
     `Home Street` = first(`Home Street`),
     `Home City` = first(`Home City`),
     `Home State` = first(`Home State`),
     `Home Postal Code` = first(`Home Postal Code`),
     .groups = "drop"
   ) %>%
-  select(-street_key)
+  select(-street_key, -name_parts)
 ```
 
 ## Export outputs
@@ -132,31 +187,67 @@ write.csv(
 
 ### Paper Culture
 
-Full state names are required; `state.name` / `state.abb` map two-letter codes.
+Column names and accepted state names come from `../data/templates/PaperCulture-AddressImportTemplate-US.xls`. Two-letter codes are mapped to the full names in that list (`DC` becomes `Washington D C`). The template’s extra `West Coast` label is skipped because it has no abbreviation.
 
 ```{r export-paperculture}
+template_path <- "../data/templates/PaperCulture-AddressImportTemplate-US.xls"
+template_sheet <- readxl::read_excel(
+  template_path,
+  sheet = "USTemplate",
+  col_names = FALSE
+)
+
+header <- as.character(unlist(template_sheet[1, 1:6]))
+valid_states <- str_trim(as.character(template_sheet[[15]]))
+valid_states <- valid_states[!is.na(valid_states) & nzchar(valid_states)]
+valid_states <- valid_states[!valid_states %in% c("Valid States", "Select a State")]
+
+is_abbrev <- str_detect(valid_states, "^[A-Za-z]{2}$")
+state_names <- valid_states[!is_abbrev]
+state_codes <- str_to_upper(valid_states[is_abbrev])
+# "West Coast" sits between Washington D C and West Virginia and would shift
+# the abbreviation pairing (DC, WV, WI, WY).
+if (length(state_names) == length(state_codes) + 1 && "West Coast" %in% state_names) {
+  state_names <- state_names[state_names != "West Coast"]
+}
+if (length(state_names) != length(state_codes)) {
+  stop("Paper Culture template state names and abbreviations do not line up.")
+}
+
+map_paper_culture_state <- function(state) {
+  state <- str_trim(as.character(state))
+  from_code <- state_names[match(str_to_upper(state), state_codes)]
+  from_name <- state_names[match(str_to_lower(state), str_to_lower(state_names))]
+  coalesce(from_code, from_name)
+}
+
 paper_culture <- contacts %>%
   mutate(
-    `Recipient Name (enter 1 per line)` = paste(`First Name`, `Last Name`),
-    USAddress1 = `Home Street`,
-    USAddress2 = NA,
-    USCity = `Home City`,
-    USState = state.name[match(`Home State`, state.abb)],
-    USZipCode = `Home Postal Code`
+    recipient = if_else(
+      is.na(`Last Name`),
+      `First Name`,
+      paste(`First Name`, `Last Name`)
+    ),
+    address1 = `Home Street`,
+    address2 = NA_character_,
+    city = `Home City`,
+    state = map_paper_culture_state(`Home State`),
+    zip = `Home Postal Code`
   ) %>%
-  select(
-    `Recipient Name (enter 1 per line)`,
-    USAddress1,
-    USAddress2,
-    USCity,
-    USState,
-    USZipCode
-  )
+  select(recipient, address1, address2, city, state, zip)
 
-write.csv(
+if (any(is.na(paper_culture$state))) {
+  unmatched <- unique(contacts$`Home State`[is.na(paper_culture$state)])
+  stop(
+    "Home State values not in the Paper Culture template: ",
+    paste(unmatched, collapse = ", ")
+  )
+}
+
+names(paper_culture) <- header
+
+writexl::write_xlsx(
   paper_culture,
-  file = paste0("../data/script-outputs/", export_date, "_holiday_paperculture.csv"),
-  row.names = FALSE,
-  na = ""
+  path = paste0("../data/script-outputs/", export_date, "_holiday_paperculture.xlsx")
 )
 ```
