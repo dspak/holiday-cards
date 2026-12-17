@@ -18,7 +18,7 @@ Export contacts as **CSV** (Google Contacts or compatible; column names must mat
 This script reads a CSV from `../data/g-contacts_exports/`. Update the path below when you use a new export.
 
 ```{r read-google-contacts, message=FALSE}
-contacts_path <- "../data/g-contacts_exports/2026-12-14_contacts.csv"
+contacts_path <- "../data/g-contacts_exports/2026-12-15_contacts.csv"
 
 contacts_raw <- read_csv(contacts_path)
 
